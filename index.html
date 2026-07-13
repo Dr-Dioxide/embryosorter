@@ -1,0 +1,101 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>EmbryoSorter Web</title>
+<script src="lib/ort.min.js"></script>
+<script src="lib/jszip.min.js"></script>
+<style>
+  :root {
+    --bg: #EEF2F7; --panel: #FFFFFF; --accent: #2563EB; --green: #16A34A;
+    --red: #DC2626; --blue: #3B82F6; --text: #1E293B; --sub: #64748B;
+    --border: #CBD5E1; --dark: #0F172A;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); }
+  header { background: var(--accent); color: white; padding: 12px 18px; display: flex; align-items: baseline; gap: 14px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header span { color: #BFDBFE; font-size: 12px; }
+  .layout { display: flex; height: calc(100vh - 46px); }
+  .sidebar { width: 280px; background: var(--panel); border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; }
+  .sidebar h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); margin: 16px 0 6px; }
+  .sidebar h2:first-child { margin-top: 0; }
+  button { cursor: pointer; border: none; border-radius: 6px; font-size: 13px; }
+  .btn-primary { background: var(--accent); color: white; padding: 9px 12px; width: 100%; font-weight: 600; }
+  .btn-green { background: var(--green); color: white; padding: 10px 12px; width: 100%; font-weight: 700; }
+  .btn-blue { background: var(--blue); color: white; padding: 8px 12px; width: 100%; font-weight: 600; }
+  .btn-flat { background: var(--bg); color: var(--text); padding: 7px 10px; }
+  .row-flat { display: flex; gap: 6px; }
+  .row-flat button { flex: 1; }
+  label.small { font-size: 12px; color: var(--text); display: block; margin-top: 8px; }
+  .value { float: right; color: var(--accent); font-weight: 700; }
+  input[type=range] { width: 100%; }
+  .file-info { font-size: 11px; color: var(--sub); margin-top: 4px; word-break: break-word; }
+  .center { flex: 1; background: var(--dark); position: relative; overflow: auto; display: flex; align-items: center; justify-content: center; }
+  #mainCanvas { max-width: 100%; max-height: 100%; cursor: default; }
+  .right { width: 320px; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; }
+  .right h2 { font-size: 12px; font-weight: 700; color: var(--accent); padding: 12px 14px 4px; margin: 0; }
+  .right p.hint { font-size: 11px; color: var(--sub); padding: 0 14px 8px; margin: 0; }
+  #list { flex: 1; overflow-y: auto; padding: 4px 8px; }
+  .org-row { display: flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: 6px; padding: 5px; margin-bottom: 5px; background: white; }
+  .org-row img { width: 44px; height: 44px; object-fit: cover; border-radius: 4px; background: var(--dark); }
+  .org-row .lbl { flex: 1; font-weight: 700; font-size: 13px; }
+  .org-row button.del { background: none; color: var(--red); font-size: 15px; padding: 2px 6px; }
+  .bottom-actions { padding: 10px 14px; border-top: 1px solid var(--border); }
+  .statusbar { background: var(--border); font-size: 12px; padding: 5px 12px; display: flex; justify-content: space-between; }
+  .hidden { display: none !important; }
+  #dropHint { color: #94A3B8; font-size: 14px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🔬 EmbryoSorter — Web</h1>
+  <span>Runs entirely in your browser. Nothing is uploaded anywhere.</span>
+</header>
+<div class="layout">
+  <div class="sidebar">
+    <h2>① Load Image</h2>
+    <button class="btn-primary" id="loadBtn">📂 Choose Image…</button>
+    <input type="file" id="fileInput" accept="image/*" class="hidden">
+    <div class="file-info" id="fileInfo">No file selected</div>
+
+    <h2>② Settings</h2>
+    <label class="small">Organism diameter (px) <span class="value" id="diamVal">80</span></label>
+    <input type="range" id="diam" min="15" max="350" value="80">
+    <label class="small">Sensitivity (lower = more detections) <span class="value" id="probVal">-1.0</span></label>
+    <input type="range" id="prob" min="-3" max="1" step="0.25" value="-1">
+    <label class="small">Crop padding (px) <span class="value" id="padVal">25</span></label>
+    <input type="range" id="pad" min="0" max="100" value="25">
+
+    <h2>③ Run Detection</h2>
+    <button class="btn-green" id="detectBtn" disabled>▶ Detect Organisms</button>
+    <p class="file-info">After detection, review results on the right before saving.</p>
+  </div>
+
+  <div class="center">
+    <div id="dropHint">Load an image to begin.</div>
+    <canvas id="mainCanvas" class="hidden"></canvas>
+  </div>
+
+  <div class="right">
+    <h2>Detected Organisms</h2>
+    <p class="hint">Check = keep. Uncheck = discard. ✕ = delete. Click + drag on the image to add any the AI missed.</p>
+    <div id="list"></div>
+    <div class="bottom-actions">
+      <div class="row-flat" style="margin-bottom:6px;">
+        <button class="btn-flat" id="selectAllBtn">Select All</button>
+        <button class="btn-flat" id="deselectAllBtn">Deselect All</button>
+      </div>
+      <button class="btn-blue" id="drawBtn">✏ Draw Missed Organism</button>
+      <div style="height:8px;"></div>
+      <button class="btn-green" id="saveBtn">✓ Save Selected (.zip)</button>
+    </div>
+  </div>
+</div>
+<div class="statusbar">
+  <span id="statusText">Load an image to begin.</span>
+  <span id="countText"></span>
+</div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
