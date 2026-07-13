@@ -3,7 +3,7 @@
 // unpad -> resize-to-original -> flow-following -> mask building.
 import { preprocess } from "./preprocess.js";
 import { bilinearResizePlane, normalize99InPlace, padPlane, unpadPlane } from "./transforms.js";
-import { followFlows, getMasks, boundingBoxes } from "./dynamics.js";
+import { followFlows, getMasks, boundingBoxes, removeBadFlowMasks } from "./dynamics.js";
 
 const DIAM_MEAN = 30.0;
 
@@ -83,10 +83,17 @@ export async function detectOrganisms(imageData, { diameter = 80, cellprobThresh
   const follow = followFlows(dyFull, dxFull, cpFull, W0, H0, cellprobThreshold, niter);
 
   status("Building masks...");
-  const { labels, nLabels } = getMasks(follow, W0, H0, 0.4);
+  const { labels } = getMasks(follow, W0, H0, 0.4);
+  let boxes = boundingBoxes(labels, W0, H0, 10);
 
-  const boxes = boundingBoxes(labels, W0, H0, 10);
+  let finalLabels = labels;
+  if (flowThreshold > 0) {
+    status("Filtering inconsistent detections...");
+    const filtered = removeBadFlowMasks(labels, boxes, dyFull, dxFull, W0, H0, flowThreshold);
+    finalLabels = filtered.labels;
+    boxes = filtered.boxes;
+  }
+
   status(`Done: ${boxes.length} organism(s) detected.`);
-
-  return { boxes, labels, nLabels, W0, H0 };
+  return { boxes, labels: finalLabels, W0, H0 };
 }

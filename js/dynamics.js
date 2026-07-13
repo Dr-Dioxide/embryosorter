@@ -1,7 +1,7 @@
 // Port of cellpose's dynamics.py flow-following + mask-building (the CPU/
-// numpy code path), covering follow_flows() and get_masks_torch(). Skips
-// remove_bad_flow_masks() (the flow-consistency filter) for this first pass
-// per the phased build plan.
+// numpy code path): follow_flows(), get_masks_torch(), and
+// remove_bad_flow_masks() (the flow-consistency filter that discards masks
+// whose shape doesn't match what the network's flow field predicts).
 
 function bilinearSample2Ch(dy, dx, w, h, y, x) {
   const y0 = Math.floor(y), x0 = Math.floor(x);
@@ -160,6 +160,105 @@ export function getMasks(follow, w, h, maxSizeFraction = 0.4) {
   }
 
   return { labels, nLabels: next - 1 };
+}
+
+// Port of masks_to_flows_cpu's per-object diffusion (_extend_centers): pumps
+// the mask's center pixel every iteration and Jacobi-averages each mask pixel
+// with its 8 neighbors, then takes the gradient of the resulting density
+// field as a synthetic "this is what the flow should look like if this mask
+// were correct" vector field.
+function extendCenters(T, localY, localX, ymed, xmed, lx, niter) {
+  const n = localY.length;
+  const newVals = new Float64Array(n);
+  for (let t = 0; t < niter; t++) {
+    T[ymed * lx + xmed] += 1;
+    for (let k = 0; k < n; k++) {
+      const idx = localY[k] * lx + localX[k];
+      newVals[k] = (1 / 9) * (
+        T[idx] + T[idx - lx] + T[idx + lx] + T[idx - 1] + T[idx + 1] +
+        T[idx - lx - 1] + T[idx - lx + 1] + T[idx + lx - 1] + T[idx + lx + 1]
+      );
+    }
+    for (let k = 0; k < n; k++) T[localY[k] * lx + localX[k]] = newVals[k];
+  }
+  return T;
+}
+
+// Builds the full-image synthetic unit-vector flow field implied purely by
+// the candidate mask shapes (masks_to_flows_cpu), one object at a time in
+// its own small bounding box for speed.
+function masksToFlows(labels, boxes, w, h) {
+  const muY = new Float64Array(w * h);
+  const muX = new Float64Array(w * h);
+  for (const b of boxes) {
+    const bw = b.x2 - b.x1 + 1, bh = b.y2 - b.y1 + 1;
+    const lx = bw + 2, ly = bh + 2;
+    const localY = [], localX = [];
+    for (let gy = b.y1; gy <= b.y2; gy++) {
+      for (let gx = b.x1; gx <= b.x2; gx++) {
+        if (labels[gy * w + gx] === b.id) { localY.push(gy - b.y1 + 1); localX.push(gx - b.x1 + 1); }
+      }
+    }
+    const n = localY.length;
+    if (n === 0) continue;
+    let sy = 0, sx = 0;
+    for (let k = 0; k < n; k++) { sy += localY[k]; sx += localX[k]; }
+    const meanY = sy / n, meanX = sx / n;
+    let best = 0, bestD = Infinity;
+    for (let k = 0; k < n; k++) {
+      const d = (localX[k] - meanX) ** 2 + (localY[k] - meanY) ** 2;
+      if (d < bestD) { bestD = d; best = k; }
+    }
+    const ymed = localY[best], xmed = localX[best];
+    const niter = Math.round(2 * (ly + lx));
+    const T = new Float64Array(lx * ly);
+    extendCenters(T, localY, localX, ymed, xmed, lx, niter);
+    for (let k = 0; k < n; k++) {
+      const yy = localY[k], xx = localX[k];
+      const dy = T[(yy + 1) * lx + xx] - T[(yy - 1) * lx + xx];
+      const dx = T[yy * lx + (xx + 1)] - T[yy * lx + (xx - 1)];
+      const gy = yy - 1 + b.y1, gx = xx - 1 + b.x1;
+      muY[gy * w + gx] = dy;
+      muX[gy * w + gx] = dx;
+    }
+  }
+  for (let i = 0; i < muY.length; i++) {
+    const norm = Math.sqrt(muY[i] * muY[i] + muX[i] * muX[i]) + 1e-60;
+    muY[i] /= norm;
+    muX[i] /= norm;
+  }
+  return { muY, muX };
+}
+
+// Port of remove_bad_flow_masks(): discards candidate masks whose shape
+// implies a flow field inconsistent with what the network actually
+// predicted -- this is what filters out the small spurious fragments that
+// pass the histogram-peak seeding step but aren't real organisms.
+export function removeBadFlowMasks(labels, boxes, dyFull, dxFull, w, h, threshold = 0.4) {
+  const { muY, muX } = masksToFlows(labels, boxes, w, h);
+  const sumSqErr = new Map(), count = new Map();
+  for (const b of boxes) { sumSqErr.set(b.id, 0); count.set(b.id, 0); }
+  for (let i = 0; i < labels.length; i++) {
+    const lbl = labels[i];
+    if (lbl === 0) continue;
+    const dyErr = muY[i] - dyFull[i] / 5;
+    const dxErr = muX[i] - dxFull[i] / 5;
+    sumSqErr.set(lbl, sumSqErr.get(lbl) + dyErr * dyErr + dxErr * dxErr);
+    count.set(lbl, count.get(lbl) + 1);
+  }
+  const badIds = new Set();
+  for (const b of boxes) {
+    const c = count.get(b.id) || 0;
+    const err = c > 0 ? sumSqErr.get(b.id) / c : 0;
+    if (err > threshold) badIds.add(b.id);
+  }
+  if (badIds.size === 0) return { labels, boxes };
+  const newLabels = new Int32Array(labels.length);
+  for (let i = 0; i < labels.length; i++) {
+    newLabels[i] = badIds.has(labels[i]) ? 0 : labels[i];
+  }
+  const newBoxes = boxes.filter((b) => !badIds.has(b.id));
+  return { labels: newLabels, boxes: newBoxes };
 }
 
 export function boundingBoxes(labels, w, h, minArea = 10) {
